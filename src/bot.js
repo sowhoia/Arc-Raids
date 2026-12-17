@@ -1,139 +1,81 @@
+'use strict';
+
+const path = require('node:path');
 const { Telegraf } = require('telegraf');
 const config = require('./config');
-const { fetchEvents, categorizeEvents } = require('./api');
-const { generateRaidImage } = require('./imageGenerator');
-const { generateCaption } = require('./messageFormatter');
+const { createUpdater } = require('./services/updater');
+const { createSubscribersStore } = require('./services/subscribers');
+const { createNotifier } = require('./services/notifier');
+const { createIconService } = require('./services/icons');
+const { registerHandlers, setupBotMeta } = require('./telegram/commands');
+const log = require('./utils/logger').child('Bot');
+const { version } = require('../package.json');
 
-if (!config.BOT_TOKEN) {
-  console.error('❌ BOT_TOKEN не указан! Создайте .env файл (см. .env.example)');
-  process.exit(1);
-}
-if (!config.CHAT_ID) {
-  console.error('❌ CHAT_ID не указан! Создайте .env файл (см. .env.example)');
-  process.exit(1);
-}
-
-const bot = new Telegraf(config.BOT_TOKEN);
-
-const state = {
-  messageId: null,
-  isUpdating: false,
-  updateCount: 0
-};
-
-async function getEventsData() {
-  const events = await fetchEvents();
-  return categorizeEvents(events);
-}
-
-// Обновить фото + caption через editMessageMedia
-async function updateMessage() {
-  if (!state.messageId || state.isUpdating) return true;
-  
-  state.isUpdating = true;
-  try {
-    const { current, upcoming } = await getEventsData();
-    const imageBuffer = await generateRaidImage(current, upcoming);
-    const caption = generateCaption(current, upcoming);
-    
-    await bot.telegram.editMessageMedia(
-      config.CHAT_ID,
-      state.messageId,
-      undefined,
-      {
-        type: 'photo',
-        media: { source: imageBuffer },
-        caption,
-        parse_mode: 'HTML'
-      }
-    );
-    
-    state.isUpdating = false;
-    return true;
-  } catch (error) {
-    state.isUpdating = false;
-    const desc = error.description || error.message || '';
-    
-    if (desc.includes('not modified')) return true;
-    if (desc.includes('not found') || desc.includes('message to edit not found')) {
-      console.log('[Bot] Message deleted, reinitializing...');
-      state.messageId = null;
-      return false;
-    }
-    if (desc.includes('Too Many')) {
-      console.log('[Bot] Rate limited, waiting...');
-      return true;
-    }
-    console.error('[Bot] Update error:', desc);
-    return true;
-  }
-}
-
-// Первичная отправка
-async function sendInitialMessage() {
-  try {
-    const { current, upcoming } = await getEventsData();
-    const imageBuffer = await generateRaidImage(current, upcoming);
-    const caption = generateCaption(current, upcoming);
-    
-    const result = await bot.telegram.sendPhoto(
-      config.CHAT_ID, 
-      { source: imageBuffer },
-      { caption, parse_mode: 'HTML' }
-    );
-    
-    console.log('[Bot] Photo sent:', result.message_id);
-    
-    // Закрепляем
-    try {
-      await bot.telegram.pinChatMessage(config.CHAT_ID, result.message_id, {
-        disable_notification: true
-      });
-      console.log('[Bot] Pinned');
-    } catch (e) {
-      console.error('[Bot] Pin error:', e.message);
-    }
-    
-    return result.message_id;
-  } catch (error) {
-    console.error('[Bot] Send error:', error.message);
-    return null;
-  }
-}
-
-// Цикл обновления
-async function loop() {
-  if (!state.messageId) {
-    state.messageId = await sendInitialMessage();
-    return;
-  }
-  
-  const ok = await updateMessage();
-  state.updateCount++;
-  
-  if (state.updateCount % 12 === 0) {
-    console.log(`[Bot] ✓ ${state.updateCount} updates, msg: ${state.messageId}`);
-  }
-}
+const SHUTDOWN_HARD_TIMEOUT_MS = 5_000;
 
 async function main() {
-  console.log('🤖 ARC Raiders Bot v2');
-  
-  await fetchEvents(true);
-  console.log('✅ API OK');
-  
-  bot.launch().then(() => console.log('✅ Polling started'));
-  console.log('✅ Bot started');
-  
-  // Первый запуск
-  state.messageId = await sendInitialMessage();
-  
-  // Обновление каждые N секунд
-  setInterval(loop, config.UPDATE_INTERVAL * 1000);
-  console.log(`✅ Update interval: ${config.UPDATE_INTERVAL}s`);
+  log.info(`🤖 ARC Raiders Bot v${version}`);
+
+  const bot = new Telegraf(config.BOT_TOKEN);
+
+  // getMe до launch: username нужен для deep-link кнопок и матчинга
+  // команд вида /now@bot ещё до старта polling.
+  const me = await bot.telegram.getMe();
+  bot.botInfo = me;
+  log.info(`Бот: @${me.username}`);
+
+  const subscribers = createSubscribersStore(path.join(config.DATA_DIR, 'subscribers.json'));
+  await subscribers.init();
+
+  const icons = createIconService(path.join(config.DATA_DIR, 'icons'));
+  const notifier = createNotifier(bot.telegram, subscribers);
+  const updater = createUpdater(bot, {
+    botUsername: me.username,
+    icons,
+    onData: (_current, upcoming, now) => notifier.check(upcoming, now),
+  });
+
+  registerHandlers(bot, {
+    subscribers,
+    requestRefresh: updater.requestRefresh,
+    botUsername: me.username,
+  });
+
+  let shuttingDown = false;
+  /** @param {NodeJS.Signals} signal */
+  const onSignal = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info(`Получен сигнал ${signal} — graceful shutdown`);
+
+    // Жёсткий предохранитель: если что-то залипло — выходим принудительно.
+    const hardKill = setTimeout(() => {
+      log.error(`Shutdown превысил ${SHUTDOWN_HARD_TIMEOUT_MS}мс — exit(1)`);
+      process.exit(1);
+    }, SHUTDOWN_HARD_TIMEOUT_MS);
+    hardKill.unref();
+
+    updater.shutdown()
+      .catch((e) => log.error('Ошибка shutdown:', e))
+      .then(() => subscribers.flush())
+      .catch((e) => log.error('Ошибка сохранения подписчиков:', e))
+      .finally(() => {
+        try { bot.stop(signal); } catch (e) { log.warn('bot.stop:', e); }
+        clearTimeout(hardKill);
+      });
+  };
+  process.once('SIGINT', () => onSignal('SIGINT'));
+  process.once('SIGTERM', () => onSignal('SIGTERM'));
+
+  bot.launch(() => log.info('Polling запущен')).catch((e) => log.error('Ошибка polling:', e));
+
+  await setupBotMeta(bot.telegram);
+  await updater.init();
+  log.info('Готов к работе');
 }
 
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
-
-main().catch(console.error);
+main().catch((err) => {
+  // eslint-disable-next-line no-console
+  console.error('Фатальная ошибка:', err);
+  process.exit(1);
+});

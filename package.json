@@ -1,11 +1,19 @@
 {
   "name": "arc-raid-bot",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "description": "Telegram bot for tracking ARC Raiders raids and events",
   "main": "src/bot.js",
   "scripts": {
     "start": "node src/bot.js",
-    "dev": "node --watch src/bot.js"
+    "dev": "node --watch src/bot.js",
+    "lint": "node -e \"const{readdirSync,statSync}=require('fs');const{join}=require('path');const{execFileSync}=require('child_process');const w=d=>readdirSync(d).flatMap(f=>{const p=join(d,f);return statSync(p).isDirectory()?w(p):p.endsWith('.js')?[p]:[];});for(const f of [...w('src'),...w('scripts')]){execFileSync(process.execPath,['--check',f],{stdio:'inherit'});}console.log('lint OK');\"",
+    "check": "node scripts/check.js",
+    "test": "node scripts/check.js",
+    "smoke": "node scripts/smoke.js",
+    "smoke:image": "node scripts/smoke-image.js"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "keywords": [
     "telegram",
@@ -19,9 +27,7 @@
   "type": "commonjs",
   "dependencies": {
     "@napi-rs/canvas": "^0.1.88",
-    "axios": "^1.13.3",
     "dotenv": "^17.2.4",
-    "node-cron": "^4.2.1",
     "sharp": "^0.34.5",
     "telegraf": "^4.16.3"
   }
